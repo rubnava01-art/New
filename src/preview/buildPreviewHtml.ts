@@ -382,10 +382,14 @@ function rewriteNestedSvgCssUrls(
   seen: ReadonlySet<string>,
 ): string {
   // <style> blocks: rewrite the CSS between the tags, keep the tags.
+  // Un @import "base.css" dentro del <style> del SVG se resuelve
+  // igual que en el documento (see rewriteCssImports): embebido
+  // verbatim resolvería contra la base data: y las reglas del archivo
+  // importado faltarían — el mismo hueco, un nivel dentro del archivo.
   svg = svg.replace(
     /(<style\b[^>]*>)([\s\S]*?)(<\/style\s*>)/gi,
     (_m, open: string, css: string, close: string) =>
-      open + rewriteCssUrls(css, byPath, seen) + close,
+      open + rewriteCssUrls(rewriteCssImports(css, byPath, seen), byPath, seen) + close,
   );
   // style="…" attributes: only inside tag spans, never in text content.
   svg = svg.replace(/<[^>]*>/g, (tag) =>
@@ -1152,6 +1156,318 @@ function rewriteSrcsetValue(value: string, byPath: Map<string, string>): string 
 }
 
 /**
+ * Avanza el cursor saltando espacios en blanco y comentarios CSS
+ * (`/* … *\/`). Un comentario sin cerrar se traga el resto del texto.
+ */
+function skipCssWsComments(css: string, i: number): number {
+  for (;;) {
+    while (i < css.length && /\s/.test(css[i])) i++;
+    if (css.startsWith('/*', i)) {
+      const end = css.indexOf('*/', i + 2);
+      if (end < 0) return css.length;
+      i = end + 2;
+      continue;
+    }
+    return i;
+  }
+}
+
+/**
+ * Quita un @charset inicial (solo es válido al principio de la hoja);
+ * los comentarios y espacios previos se conservan.
+ */
+function stripLeadingCharset(css: string): string {
+  const m = /^(\s*(?:\/\*[\s\S]*?\*\/\s*)*)@charset\b[^;]*;/i.exec(css);
+  return m ? m[1] + css.slice(m[0].length) : css;
+}
+
+/**
+ * Reescribe los @import que apuntan a un .css del proyecto dentro de
+ * un texto CSS, inlinando el contenido del archivo importado — o null
+ * cuando el @import no se puede inlinar y debe quedarse intacto.
+ *
+ * El hueco: un styles.css con `@import "base.css";` se inlinda en la
+ * vista previa tal cual (vía <link>), y el @import resuelve contra la
+ * base about:srcdoc, que no puede resolver nada — las reglas del
+ * archivo importado faltan en silencio en la vista previa mientras el
+ * ZIP exportado las aplica, la misma mentira que los arreglos del
+ * 23-11 al 05-12, solo que en la hoja de estilos en vez de en el
+ * marcado. Un @import con url() tampoco se salvaba: rewriteCssUrls
+ * solo reescribe url() a imágenes (.svg) y un .css no es una imagen,
+ * así que quedaba intacto y roto igualmente.
+ *
+ * Solo se tocan los @import de la zona de imports — los que aparecen
+ * antes que cualquier otra regla (saltando espacios, comentarios,
+ * @charset y sentencias @layer): un @import tras una regla lo ignora
+ * el navegador, así que inlinarlo ahí aplicaría reglas que el ZIP no
+ * aplica, una mentira en sentido contrario. Por la misma regla, un
+ * @import dentro de un comentario o de una cadena nunca se alcanza:
+ * los comentarios se saltan y las cadenas solo existen dentro de
+ * reglas, que cierran la zona. Un @import dentro de un @media tampoco
+ * se toca: ahí es inválido y el navegador lo ignora.
+ *
+ * Formas aceptadas: `@import "base.css";`, `@import 'base.css';`,
+ * `@import url(base.css);` (con o sin comillas), con query/fragmento
+ * (`base.css?v=2`). Con lista de medios (`@import "base.css" screen
+ * and (max-width: 600px);`) el contenido se envuelve en un @media
+ * con esa lista, que es la semántica del @import. Quedan intactos:
+ * externos (`https:…`, `//cdn…`), inexistentes, subcarpetas, no-css,
+ * con `supports(…)` o `layer(…)` (no se pueden representar con un
+ * simple inline) y los que cierran un ciclo (a → b → a): `seen` es la
+ * cadena de archivos en curso de inlining y un archivo ya en ella se
+ * deja intacto en vez de recursar para siempre — el ciclo tampoco
+ * puede renderizar bien, pero no debe colgar el build de la vista
+ * previa. El contenido importado se procesa recursivamente (sus
+ * propios @import se resuelven igual) y se le quita un @charset
+ * inicial, que fuera del inicio de la hoja el navegador ignoraría.
+ * El contenido se escapa con escapeInlineCss antes de insertarlo, por
+ * la misma razón que el CSS inlinado desde <link>: un `</style`
+ * dentro del archivo importado no debe cerrar el bloque <style> que
+ * lo recibe. Las referencias url(...) del contenido importado las
+ * reescribe después el pase rewriteCssUrls del documento (o el pase
+ * anidado dentro de un SVG embebido), igual que hace con el CSS
+ * inlinado desde <link>.
+ */
+function rewriteCssImports(
+  css: string,
+  byPath: Map<string, string>,
+  seen: ReadonlySet<string> = new Set(),
+): string {
+  let out = '';
+  let i = 0;
+  for (;;) {
+    const at = skipCssWsComments(css, i);
+    // @charset "…"; se conserva tal cual (solo es válido al inicio;
+    // un segundo @charset lo ignora el navegador, así que no estorba).
+    const charset = /^@charset\b[^;]*;/i.exec(css.slice(at));
+    if (charset) {
+      out += css.slice(i, at + charset[0].length);
+      i = at + charset[0].length;
+      continue;
+    }
+    // @layer a, b; (forma de sentencia) se conserva; la forma de
+    // bloque (@layer a { … }) es una regla y cierra la zona de imports.
+    const layerStmt = /^@layer\b[^;{]*;/i.exec(css.slice(at));
+    if (layerStmt) {
+      out += css.slice(i, at + layerStmt[0].length);
+      i = at + layerStmt[0].length;
+      continue;
+    }
+    const imp = /^@import\b/i.exec(css.slice(at));
+    if (!imp) break;
+    let j = skipCssWsComments(css, at + imp[0].length);
+    let ref: string | null = null;
+    let end: number;
+    if (css[j] === '"' || css[j] === "'") {
+      const q = css[j];
+      const close = css.indexOf(q, j + 1);
+      if (close < 0) break;
+      ref = css.slice(j + 1, close);
+      end = close + 1;
+    } else if (/^url\(/i.test(css.slice(j))) {
+      const m = /^url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)/i.exec(css.slice(j));
+      if (!m) break;
+      ref = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+      end = j + m[0].length;
+    } else {
+      break;
+    }
+    const semi = css.indexOf(';', end);
+    if (semi < 0) break;
+    const tail = css.slice(end, semi).trim();
+    const name = ref !== null ? normalizeLocalRef(ref) : null;
+    const content =
+      name !== null && name.toLowerCase().endsWith('.css') ? byPath.get(name) : undefined;
+    const tailOk =
+      !/^supports\s*\(/i.test(tail) && !/^layer\b/i.test(tail) && !/\blayer\s*\(/i.test(tail);
+    if (content !== undefined && name !== null && !seen.has(name) && tailOk) {
+      const nextSeen = new Set(seen);
+      nextSeen.add(name);
+      const inner = escapeInlineCss(
+        stripLeadingCharset(rewriteCssImports(content, byPath, nextSeen)),
+      );
+      out += css.slice(i, at);
+      out += tail ? `@media ${tail} {\n${inner}\n}` : inner;
+      i = semi + 1;
+      continue;
+    }
+    // No se puede inlinar (externo, inexistente, no-css, ciclo,
+    // supports()/layer()): se copia tal cual y se sigue buscando
+    // más @import en la zona — en CSS real varios @import seguidos
+    // son todos válidos.
+    out += css.slice(i, semi + 1);
+    i = semi + 1;
+  }
+  out += css.slice(i);
+  return out;
+}
+
+/**
+ * Reescribe los @import de archivos .css del proyecto dentro de cada
+ * bloque <style> del documento assemblado (el CSS inlinado desde
+ * <link> y los <style> del propio index.html, incluidos los de un
+ * <svg> en línea: un @import ahí también resolvería contra la base
+ * srcDoc). Corre después de inlinar <link>/<script> y antes de
+ * rewriteCssUrls, para que las url(...) del contenido importado se
+ * reescriban después como las del resto del CSS. Los <style> dentro
+ * de cadenas JS se tratarían igual que en los demás pases (misma
+ * salvedad documentada en rewriteNestedSvgCssUrls).
+ */
+function rewriteCssImportsInDocument(html: string, byPath: Map<string, string>): string {
+  return html.replace(
+    /(<style\b[^>]*>)([\s\S]*?)(<\/style\s*>)/gi,
+    (_m, open: string, css: string, close: string) =>
+      open + rewriteCssImports(css, byPath) + close,
+  );
+}
+
+/**
+ * data: URL con el contenido de un módulo .js del proyecto, con sus
+ * propios import relativos reescritos igual (see rewriteModuleImports)
+ * — o null cuando no se puede representar (el archivo ya está en la
+ * cadena de inlining: un ciclo a → b → a no tiene identidad compartida
+ * en URLs por contenido, así que el import cíclico se deja intacto en
+ * vez de recursar para siempre; seguirá roto como hoy, pero no cuelga
+ * el build de la vista previa).
+ *
+ * encodeURIComponent no escapa ' ( ) ni <: la comilla simple cerraría
+ * un especificador entrecomillado con ', los paréntesis dejarían que
+ * el pase rewriteCssUrls del documento casara un `url(` literal dentro
+ * de la data: URL y lo corrompiera (la misma razón que en
+ * imageDataUri), y un `<` literal dejaría un `</script` dentro del
+ * bloque <script> que recibe la URL. Codificar los cuatro recupera
+ * los bytes exactos al decodificar.
+ */
+function moduleDataUri(
+  name: string,
+  content: string,
+  byPath: Map<string, string>,
+  seen: ReadonlySet<string> = new Set(),
+): string | null {
+  if (seen.has(name)) return null; // ciclo: ya en la cadena de inlining
+  const nextSeen = new Set(seen);
+  nextSeen.add(name);
+  const rewritten = rewriteModuleImports(content, byPath, nextSeen);
+  const encoded = encodeURIComponent(rewritten)
+    .replace(/'/g, '%27')
+    .replace(/\(/g, '%28')
+    .replace(/\)/g, '%29')
+    .replace(/</g, '%3C');
+  return `data:text/javascript,${encoded}`;
+}
+
+/**
+ * Reescribe los import de archivos .js del proyecto dentro de un
+ * módulo ES, sustituyendo cada especificador relativo por una data:
+ * URL con el contenido del archivo importado (see moduleDataUri).
+ *
+ * El hueco: un `<script type="module" src="app.js">` se inlinda en la
+ * vista previa tal cual, y un `import { x } from './utils.js'` dentro
+ * de app.js resuelve contra la base about:srcdoc, que no puede
+ * resolver nada — el import falla, las funciones del módulo no
+ * existen y la app se queda a medias en silencio (o con un error de
+ * consola) mientras el ZIP exportado funciona: la misma mentira que
+ * los arreglos del 23-11 al 06-12, solo que en el JavaScript en vez
+ * de en el marcado o en el CSS — y el gemelo exacto del @import de
+ * ayer, un nivel más hondo: ayer la referencia vivía en la hoja de
+ * estilos, hoy vive en el módulo.
+ *
+ * Por qué una data: URL y no inlinar el módulo importado en el mismo
+ * script: inlinar mezclaría dos módulos en uno (colisiones de nombres,
+ * bindings de export) — eso es empaquetar, no reescribir. Una data:
+ * URL es un módulo independiente con su propio ámbito, y su contenido
+ * ya lleva sus propios import reescritos, así que la cadena entera
+ * (app.js → utils.js → helpers.js) resuelve sin tocar la red ni la
+ * base srcDoc. Los navegadores basados en Chromium y Firefox importan
+ * módulos desde data: URLs; la confirmación en navegador real queda
+ * pendiente como en las mejoras anteriores.
+ *
+ * Formas aceptadas: import estático (`import { x } from './u.js'`,
+ * `import './u.js'`, también `import type … from` y la forma sin
+ * espacios `import{x}from'…'`), re-export (`export { x } from
+ * './u.js'`, `export * from './u.js'`) e import dinámico
+ * (`import('./u.js')`). Quedan intactos: externos (`https:…`,
+ * `//cdn…`), bare (`react`), inexistentes, no-js (`.json`, `.css`) y
+ * los que cierran un ciclo (see moduleDataUri). `import.meta` no se
+ * toca (no hay comilla tras `import`). Un import dentro de un
+ * comentario o de una cadena se reescribe igual — la misma salvedad
+ * documentada en rewriteCssUrls para `url()` dentro de cadenas JS:
+ * el valor reescrito sigue siendo un especificador válido que apunta
+ * al mismo módulo, así que solo una cadena de prosa que copie la
+ * sintaxis exacta de un import cambiaría de texto.
+ */
+function rewriteModuleImports(
+  js: string,
+  byPath: Map<string, string>,
+  seen: ReadonlySet<string> = new Set(),
+): string {
+  const toDataUri = (spec: string): string | null => {
+    const name = normalizeLocalRef(spec);
+    if (name === null || !name.toLowerCase().endsWith('.js')) return null;
+    const content = byPath.get(name);
+    if (content === undefined) return null;
+    return moduleDataUri(name, content, byPath, seen);
+  };
+  const replaceSpecifier = (
+    m: string,
+    prefix: string,
+    quote: string,
+    spec: string,
+    suffix = '',
+  ): string => {
+    const uri = toDataUri(spec);
+    if (uri === null) return m;
+    return `${prefix}${quote}${uri}${quote}${suffix}`;
+  };
+  // import estático: `import { x } from './u.js'` o `import './u.js'`.
+  js = js.replace(
+    /(\bimport(?:\s*[^'";]*?\s*from\s*|\s*))(["'])([^"']+)\2/g,
+    (m, prefix: string, quote: string, spec: string) =>
+      replaceSpecifier(m, prefix, quote, spec),
+  );
+  // re-export: `export { x } from './u.js'`, `export * from './u.js'`.
+  js = js.replace(
+    /(\bexport\b[^'";]*?\bfrom\s*)(["'])([^"']+)\2/g,
+    (m, prefix: string, quote: string, spec: string) =>
+      replaceSpecifier(m, prefix, quote, spec),
+  );
+  // import dinámico: `import('./u.js')`.
+  js = js.replace(
+    /(\bimport\s*\(\s*)(["'])([^"']+)\2(\s*\))/g,
+    (m, prefix: string, quote: string, spec: string, suffix: string) =>
+      replaceSpecifier(m, prefix, quote, spec, suffix),
+  );
+  return js;
+}
+
+/**
+ * Reescribe los import de archivos .js del proyecto dentro de los
+ * bloques <script type="module"> escritos en el propio index.html —
+ * el mismo hueco que en un módulo inlinado desde <script src>, solo
+ * que el módulo vive ya en el documento: su `import './utils.js'`
+ * también resuelve contra about:srcdoc y también falla en silencio.
+ * Corre antes de inlinar los <script src>, para no volver a escanear
+ * los bloques que ese pase crea (sus import ya se reescribieron con
+ * su propia cadena `seen`, que incluye el archivo inlinado: un
+ * auto-import dejado intacto ahí no debe reescribirse aquí con una
+ * cadena vacía en una segunda instancia del mismo módulo).
+ * Los scripts clásicos (sin type="module") no se tocan: un `import`
+ * ahí es un error de sintaxis de todos modos.
+ */
+function rewriteInlineModuleImports(html: string, byPath: Map<string, string>): string {
+  return html.replace(
+    /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi,
+    (m, attrs: string, body: string) => {
+      if (/\bsrc\s*=/.test(attrs)) return m; // con src: lo inlina el pase de <script src>
+      const type = attrValue(`<script ${attrs}>`, 'type');
+      if (type === null || type.trim().toLowerCase() !== 'module') return m;
+      const rewritten = rewriteModuleImports(body, byPath);
+      return rewritten === body ? m : `<script${attrs}>${rewritten}</script>`;
+    },
+  );
+}
+
+/**
  * Rewrite local image references inside CSS url(...) to data: URIs.
  * Runs over the whole assembled document, so it covers the CSS inlined
  * from project .css files, <style> blocks inside index.html, and inline
@@ -1217,7 +1533,18 @@ function rewriteCssUrls(
  * rewriteSvgUseRefs) — so the preview shows the symbol the exported
  * ZIP shows, rather than an empty <use>; a <use href="otro.svg">
  * with no fragment inlines the file's whole root element the same
- * way.
+ * way. Un @import "base.css" dentro del CSS del proyecto (el inlinado
+ * desde <link> o un <style> del propio index.html) se resuelve
+ * inlinando el archivo importado (see rewriteCssImportsInDocument):
+ * dejado tal cual resolvería contra la base about:srcdoc y sus reglas
+ * faltarían en la vista previa mientras el ZIP las aplica. Un
+ * `import './utils.js'` dentro de un módulo ES — el inlinado desde
+ * <script type="module" src> o un <script type="module"> escrito en
+ * el propio index.html — se resuelve igual reescribiendo el
+ * especificador a una data: URL con el contenido del archivo
+ * importado (see rewriteModuleImports): dejado tal cual resolvería
+ * contra la misma base y fallaría en silencio mientras el ZIP lo
+ * resuelve.
  *
  * Los atributos que cambian el comportamiento de la etiqueta se
  * conservan al inlinear: un `<script type="module" src="app.js">` se
@@ -1252,6 +1579,12 @@ export function buildPreviewHtml(files: ProjectFile[]): string {
     },
   );
 
+  // import './utils.js' dentro de un <script type="module"> escrito
+  // en el propio index.html: se reescribe antes de inlinar los
+  // <script src>, para no volver a escanear los bloques que ese pase
+  // crea (see rewriteInlineModuleImports).
+  html = rewriteInlineModuleImports(html, byPath);
+
   // Inline <script src="..."></script> for project JS files.
   html = html.replace(
     /<script\b[^>]*src=["']([^"']+)["'][^>]*>\s*<\/script>/gi,
@@ -1262,9 +1595,30 @@ export function buildPreviewHtml(files: ProjectFile[]): string {
       const attrs =
         (type !== null ? ` type="${escapeAttr(type)}"` : '') +
         (hasBoolAttr(_tag, 'nomodule') ? ' nomodule' : '');
-      return `<script${attrs}>\n/* inlined from ${escapeComment(normalizeLocalRef(src) ?? src)} */\n${escapeInlineJs(js)}\n</script>`;
+      // En un módulo, los import relativos del archivo inlinado se
+      // reescriben a data: URLs con el contenido del archivo
+      // importado (see rewriteModuleImports): dejados tal cual
+      // resolverían contra la base about:srcdoc y fallarían en
+      // silencio, mientras el ZIP exportado los resuelve. `seen`
+      // arranca con el propio archivo, así que un auto-import (o un
+      // ciclo) se deja intacto en vez de recursar para siempre. En
+      // un script clásico no hay import válidos, así que no se toca.
+      const isModule = type !== null && type.trim().toLowerCase() === 'module';
+      const name = normalizeLocalRef(src);
+      const body =
+        isModule && name !== null
+          ? rewriteModuleImports(js, byPath, new Set([name]))
+          : js;
+      return `<script${attrs}>\n/* inlined from ${escapeComment(normalizeLocalRef(src) ?? src)} */\n${escapeInlineJs(body)}\n</script>`;
     },
   );
+
+  // @import "base.css" dentro del CSS del proyecto: se resuelve
+  // inlinando el archivo importado (see rewriteCssImportsInDocument)
+  // antes de que rewriteCssUrls reescriba las url(...) del contenido
+  // importado, y antes de rewriteSvgUseRefs para que el <defs> que
+  // este añade vea ya el CSS final.
+  html = rewriteCssImportsInDocument(html, byPath);
 
   // <use href="icons.svg#home"> references a symbol inside another
   // project file: it cannot resolve in a srcDoc iframe, and it cannot
