@@ -23,18 +23,33 @@ import type { ProjectFile } from '../types';
  * stays blocked (frames, workers, forms, objects, <base>) is what the
  * generated code must never be able to do.
  *
+ * script-src and connect-src ALSO allow data: — the preview itself
+ * rewrites project references to data: URLs (module imports since
+ * 07-12, JSON imports since 08-12, fetch() since 09-12), and without
+ * data: in the directive the browser would refuse the very URL the
+ * preview emitted: a module imported from data: is a script fetch
+ * (script-src), a fetch(data:…) is a connect fetch (connect-src).
+ * data: content here is never foreign: it is the project's own files,
+ * percent-encoded by the preview builder, so allowing it adds no new
+ * trust — a generated script could already fetch any https: URL and
+ * eval its text under 'unsafe-inline' anyway. The 07-12 module-import
+ * fix and the 08-12 JSON-import fix only become real in a browser with
+ * this line: before it, their data: URLs were CSP-blocked in the
+ * preview (their real-browser confirmation was still pending, as their
+ * logs said).
+ *
  * This matters most for the "open in new tab" view, which — unlike the
  * sandboxed iframe — runs without the iframe sandbox. If the project already
  * ships its own Content-Security-Policy meta tag, it is left untouched.
  */
 export const PREVIEW_CSP = [
   "default-src 'none'",
-  "script-src 'unsafe-inline' https: http:",
+  "script-src 'unsafe-inline' data: https: http:",
   "style-src 'unsafe-inline' https: http:",
   'img-src data: blob: https: http:',
   'font-src data: https: http:',
   'media-src data: blob: https: http:',
-  'connect-src https: http:',
+  'connect-src data: https: http:',
   "object-src 'none'",
   "base-uri 'none'",
   "form-action 'none'",
@@ -1322,6 +1337,39 @@ function rewriteCssImportsInDocument(html: string, byPath: Map<string, string>):
 }
 
 /**
+ * data: URL con el contenido de un archivo .json del proyecto, para
+ * usarla como especificador de un import JSON (`import data from
+ * './data.json' with { type: 'json' }`, see rewriteModuleImports).
+ * La codificación es la misma que en moduleDataUri por las mismas
+ * cuatro razones: ' cerraría el especificador entrecomillado, ( )
+ * dejarían que rewriteCssUrls casara un `url(` literal dentro de la
+ * data: URL y < dejaría un `</script` dentro del bloque que la
+ * recibe. Al decodificar se recuperan los bytes exactos del JSON.
+ */
+/**
+ * Codifica el contenido de un archivo para vivir dentro de una data:
+ * URL entrecomillada en JS o en un atributo HTML. Compartida por
+ * jsonDataUri, moduleDataUri y fetchDataUri: encodeURIComponent no
+ * escapa ' ( ) ni <, y los cuatro romperían el contenedor — la comilla
+ * simple cerraría un especificador entrecomillado con ', los paréntesis
+ * dejarían que el pase rewriteCssUrls del documento casara un `url(`
+ * literal dentro de la data: URL y lo corrompiera, y un `<` dejaría un
+ * `</script` dentro del bloque que recibe la URL. Al decodificar se
+ * recuperan los bytes exactos.
+ */
+function encodeDataUriPayload(content: string): string {
+  return encodeURIComponent(content)
+    .replace(/'/g, '%27')
+    .replace(/\(/g, '%28')
+    .replace(/\)/g, '%29')
+    .replace(/</g, '%3C');
+}
+
+function jsonDataUri(content: string): string {
+  return `data:application/json,${encodeDataUriPayload(content)}`;
+}
+
+/**
  * data: URL con el contenido de un módulo .js del proyecto, con sus
  * propios import relativos reescritos igual (see rewriteModuleImports)
  * — o null cuando no se puede representar (el archivo ya está en la
@@ -1329,14 +1377,6 @@ function rewriteCssImportsInDocument(html: string, byPath: Map<string, string>):
  * en URLs por contenido, así que el import cíclico se deja intacto en
  * vez de recursar para siempre; seguirá roto como hoy, pero no cuelga
  * el build de la vista previa).
- *
- * encodeURIComponent no escapa ' ( ) ni <: la comilla simple cerraría
- * un especificador entrecomillado con ', los paréntesis dejarían que
- * el pase rewriteCssUrls del documento casara un `url(` literal dentro
- * de la data: URL y lo corrompiera (la misma razón que en
- * imageDataUri), y un `<` literal dejaría un `</script` dentro del
- * bloque <script> que recibe la URL. Codificar los cuatro recupera
- * los bytes exactos al decodificar.
  */
 function moduleDataUri(
   name: string,
@@ -1348,18 +1388,97 @@ function moduleDataUri(
   const nextSeen = new Set(seen);
   nextSeen.add(name);
   const rewritten = rewriteModuleImports(content, byPath, nextSeen);
-  const encoded = encodeURIComponent(rewritten)
-    .replace(/'/g, '%27')
-    .replace(/\(/g, '%28')
-    .replace(/\)/g, '%29')
-    .replace(/</g, '%3C');
-  return `data:text/javascript,${encoded}`;
+  return `data:text/javascript,${encodeDataUriPayload(rewritten)}`;
 }
 
 /**
- * Reescribe los import de archivos .js del proyecto dentro de un
- * módulo ES, sustituyendo cada especificador relativo por una data:
- * URL con el contenido del archivo importado (see moduleDataUri).
+ * MIME types para los archivos del proyecto que un `fetch()` puede
+ * pedir en la vista previa. Son exactamente las extensiones que el
+ * validador permite en un proyecto (see validateOps
+ * ALLOWED_EXTENSIONS), así que todo archivo fetchable tiene su tipo:
+ * el `response.json()` de un .json, el `response.text()` de un .txt o
+ * un .md y el `response.blob()` de un .svg dependen de que el tipo
+ * sea el del archivo, no un genérico.
+ */
+const FETCH_MIME: Record<string, string> = {
+  '.json': 'application/json',
+  '.js': 'text/javascript',
+  '.css': 'text/css',
+  '.html': 'text/html',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.svg': 'image/svg+xml',
+};
+
+/**
+ * data: URL con el contenido CRUDO de un archivo del proyecto, o null
+ * cuando no se puede representar (externo, inexistente, con subcarpeta
+ * o de una extensión sin MIME conocido). Crudo a propósito: un fetch
+ * devuelve los bytes del archivo, y en el ZIP exportado eso es
+ * exactamente lo que devuelve — reescribir los import o las
+ * referencias dentro del contenido fetchado cambiaría el texto que el
+ * código del proyecto lee (un `fetch('utils.js')` para mostrar el
+ * código debe ver el código tal cual, no una versión reescrita).
+ */
+function fetchDataUri(name: string, content: string): string | null {
+  const dot = name.lastIndexOf('.');
+  const mime = dot >= 0 ? FETCH_MIME[name.slice(dot).toLowerCase()] : undefined;
+  if (!mime) return null;
+  return `data:${mime},${encodeDataUriPayload(content)}`;
+}
+
+/**
+ * Reescribe los `fetch('archivo')` de archivos del proyecto dentro de
+ * un JavaScript, sustituyendo la URL relativa por una data: URL con el
+ * contenido del archivo (see fetchDataUri).
+ *
+ * El hueco: un `fetch('./data.json')` dentro del código del proyecto
+ * resuelve contra la base about:srcdoc, que no puede resolver nada —
+ * el fetch rechaza, el `.then(r => r.json())` nunca llega y la app se
+ * queda a medias en silencio mientras el ZIP exportado lo resuelve:
+ * el mismo eslabón de la cadena de "la vista previa miente sobre el
+ * propio proyecto" (23-11 al 08-12), esta vez en la lectura de datos
+ * en vez de en el código o en el marcado — el gemelo del import JSON
+ * de ayer, un nivel más hondo: ayer el dato entraba por `import`, hoy
+ * entra por `fetch`. Y con una vuelta más: reescribir no bastaba, el
+ * propio CSP de la vista previa bloqueaba el fetch a una data: URL —
+ * `connect-src` no incluía `data:` (see PREVIEW_CSP) — así que la
+ * reescritura va acompañada del permiso en la política.
+ *
+ * Solo el primer argumento cuando es un literal entrecomillado
+ * (`fetch('./data.json')`, también con comillas dobles y con un
+ * segundo argumento de opciones). Quedan intactos: externos
+ * (`https:…`, `//cdn…`), inexistentes, con subcarpeta, con plantilla
+ * (`` fetch(`./${f}.json`) `` — la URL se construye en tiempo de
+ * ejecución y no hay un archivo que resolver) y con variable. Un
+ * fetch dentro de un comentario o de una cadena se reescribe igual —
+ * la misma salvedad documentada en rewriteModuleImports: el valor
+ * reescrito sigue siendo una URL válida que devuelve el mismo
+ * archivo, así que solo una cadena de prosa que copie la sintaxis
+ * exacta de un fetch cambiaría de texto. Idempotente: una data: URL
+ * ya reescrita no es una referencia local (see normalizeLocalRef) y
+ * se deja tal cual en un segundo pase.
+ */
+function rewriteFetchUrls(js: string, byPath: Map<string, string>): string {
+  return js.replace(
+    /(\bfetch\s*\(\s*)(["'])([^"']+)\2/g,
+    (m, prefix: string, quote: string, spec: string) => {
+      const name = normalizeLocalRef(spec);
+      if (name === null) return m;
+      const content = byPath.get(name);
+      if (content === undefined) return m;
+      const uri = fetchDataUri(name, content);
+      if (uri === null) return m;
+      return `${prefix}${quote}${uri}${quote}`;
+    },
+  );
+}
+
+/**
+ * Reescribe los import de archivos .js y .json del proyecto dentro de
+ * un módulo ES, sustituyendo cada especificador relativo por una data:
+ * URL con el contenido del archivo importado (see moduleDataUri y
+ * jsonDataUri).
  *
  * El hueco: un `<script type="module" src="app.js">` se inlinda en la
  * vista previa tal cual, y un `import { x } from './utils.js'` dentro
@@ -1386,27 +1505,52 @@ function moduleDataUri(
  * `import './u.js'`, también `import type … from` y la forma sin
  * espacios `import{x}from'…'`), re-export (`export { x } from
  * './u.js'`, `export * from './u.js'`) e import dinámico
- * (`import('./u.js')`). Quedan intactos: externos (`https:…`,
- * `//cdn…`), bare (`react`), inexistentes, no-js (`.json`, `.css`) y
- * los que cierran un ciclo (see moduleDataUri). `import.meta` no se
- * toca (no hay comilla tras `import`). Un import dentro de un
- * comentario o de una cadena se reescribe igual — la misma salvedad
- * documentada en rewriteCssUrls para `url()` dentro de cadenas JS:
- * el valor reescrito sigue siendo un especificador válido que apunta
- * al mismo módulo, así que solo una cadena de prosa que copie la
- * sintaxis exacta de un import cambiaría de texto.
+ * (`import('./u.js')`). Un import JSON (`import data from
+ * './data.json' with { type: 'json' }`, o la forma antigua `assert`,
+ * o el dinámico `import('./data.json', { with: { type: 'json' } })`)
+ * se reescribe a una `data:application/json,…` con el contenido del
+ * archivo — la cláusula de atributos se conserva tal cual, porque el
+ * navegador la exige para un módulo JSON. Sin esa cláusula (o con un
+ * type distinto de 'json') el .json se deja intacto: sin atributo el
+ * import JSON también falla en el ZIP, así que dejarlo es honesto, no
+ * una mentira. Quedan intactos: externos (`https:…`, `//cdn…`), bare
+ * (`react`), inexistentes, no-js/no-json (`.css`) y los que cierran
+ * un ciclo (see moduleDataUri). `import.meta` no se toca (no hay
+ * comilla tras `import`). Un import dentro de un comentario o de una
+ * cadena se reescribe igual — la misma salvedad documentada en
+ * rewriteCssUrls para `url()` dentro de cadenas JS: el valor
+ * reescrito sigue siendo un especificador válido que apunta al mismo
+ * módulo, así que solo una cadena de prosa que copie la sintaxis
+ * exacta de un import cambiaría de texto.
  */
 function rewriteModuleImports(
   js: string,
   byPath: Map<string, string>,
   seen: ReadonlySet<string> = new Set(),
 ): string {
-  const toDataUri = (spec: string): string | null => {
+  // ¿La cláusula de atributos (el texto tras el especificador:
+  // `with { type: 'json' }`, `assert { … }`, o el objeto de opciones
+  // del import dinámico) declara un módulo JSON? Solo se acepta un
+  // type entrecomillado con el valor exacto 'json': `type: json`
+  // sin comillas es sintaxis válida pero el navegador lo rechaza en
+  // tiempo de ejecución, así que no es un import JSON válido.
+  const declaresJsonType = (clause: string | undefined): boolean => {
+    if (clause === undefined) return false;
+    return /\btype\s*:\s*["']json["']/.test(clause);
+  };
+  const toDataUri = (spec: string, attrs?: string): string | null => {
     const name = normalizeLocalRef(spec);
-    if (name === null || !name.toLowerCase().endsWith('.js')) return null;
+    if (name === null) return null;
     const content = byPath.get(name);
     if (content === undefined) return null;
-    return moduleDataUri(name, content, byPath, seen);
+    if (name.toLowerCase().endsWith('.js')) {
+      return moduleDataUri(name, content, byPath, seen);
+    }
+    if (name.toLowerCase().endsWith('.json')) {
+      if (!declaresJsonType(attrs)) return null;
+      return jsonDataUri(content);
+    }
+    return null;
   };
   const replaceSpecifier = (
     m: string,
@@ -1414,30 +1558,46 @@ function rewriteModuleImports(
     quote: string,
     spec: string,
     suffix = '',
+    attrs?: string,
   ): string => {
-    const uri = toDataUri(spec);
+    const uri = toDataUri(spec, attrs);
     if (uri === null) return m;
     return `${prefix}${quote}${uri}${quote}${suffix}`;
   };
-  // import estático: `import { x } from './u.js'` o `import './u.js'`.
+  // import estático: `import { x } from './u.js'` o `import './u.js'`,
+  // con una cláusula `with { … }` / `assert { … }` opcional tras el
+  // especificador (la que hace válido un import JSON). La cláusula se
+  // captura sin las comillas que pueda llevar dentro: un `{[^}]*}` no
+  // anida, y la cláusula de un import JSON no anida nunca.
   js = js.replace(
-    /(\bimport(?:\s*[^'";]*?\s*from\s*|\s*))(["'])([^"']+)\2/g,
-    (m, prefix: string, quote: string, spec: string) =>
-      replaceSpecifier(m, prefix, quote, spec),
+    /(\bimport(?:\s*[^'";]*?\s*from\s*|\s*))(["'])([^"']+)\2(\s*(?:\bwith\b|\bassert\b)\s*\{[^}]*\})?/g,
+    (m, prefix: string, quote: string, spec: string, clause: string | undefined) =>
+      replaceSpecifier(m, prefix, quote, spec, clause ?? '', clause),
   );
-  // re-export: `export { x } from './u.js'`, `export * from './u.js'`.
+  // re-export: `export { x } from './u.js'`, `export * from './u.js'`,
+  // con la misma cláusula opcional (`export { data } from
+  // './data.json' with { type: 'json' }`).
   js = js.replace(
-    /(\bexport\b[^'";]*?\bfrom\s*)(["'])([^"']+)\2/g,
-    (m, prefix: string, quote: string, spec: string) =>
-      replaceSpecifier(m, prefix, quote, spec),
+    /(\bexport\b[^'";]*?\bfrom\s*)(["'])([^"']+)\2(\s*(?:\bwith\b|\bassert\b)\s*\{[^}]*\})?/g,
+    (m, prefix: string, quote: string, spec: string, clause: string | undefined) =>
+      replaceSpecifier(m, prefix, quote, spec, clause ?? '', clause),
   );
-  // import dinámico: `import('./u.js')`.
+  // import dinámico: `import('./u.js')`, o con opciones
+  // `import('./data.json', { with: { type: 'json' } })` — el objeto
+  // de opciones anida un nivel (`with: { … }`), así que el patrón
+  // admite un nivel de llaves dentro. La cláusula que se comprueba
+  // es todo el objeto de opciones.
   js = js.replace(
-    /(\bimport\s*\(\s*)(["'])([^"']+)\2(\s*\))/g,
+    /(\bimport\s*\(\s*)(["'])([^"']+)\2((?:\s*,\s*\{(?:[^{}]|\{[^{}]*\})*\})?\s*\))/g,
     (m, prefix: string, quote: string, spec: string, suffix: string) =>
-      replaceSpecifier(m, prefix, quote, spec, suffix),
+      replaceSpecifier(m, prefix, quote, spec, suffix, suffix),
   );
-  return js;
+  // Un fetch() dentro del mismo módulo tiene el mismo hueco que sus
+  // import (resuelve contra about:srcdoc): se reescribe aquí para
+  // que cubra también los módulos importados transitivamente — el
+  // contenido de un módulo inlinado como data: URL pasa por esta
+  // función (see moduleDataUri) — no solo el módulo de entrada.
+  return rewriteFetchUrls(js, byPath);
 }
 
 /**
@@ -1462,6 +1622,42 @@ function rewriteInlineModuleImports(html: string, byPath: Map<string, string>): 
       const type = attrValue(`<script ${attrs}>`, 'type');
       if (type === null || type.trim().toLowerCase() !== 'module') return m;
       const rewritten = rewriteModuleImports(body, byPath);
+      return rewritten === body ? m : `<script${attrs}>${rewritten}</script>`;
+    },
+  );
+}
+
+/**
+ * Reescribe los `fetch('archivo')` de archivos del proyecto dentro de
+ * los bloques <script> escritos en el propio index.html — el mismo
+ * hueco que en un módulo inlinado desde <script src>, solo que el
+ * código vive ya en el documento: su `fetch('./data.json')` también
+ * resuelve contra about:srcdoc y también falla en silencio. Cubre
+ * todos los bloques sin src (clásicos y de módulo: los de módulo ya
+ * pasaron por rewriteInlineModuleImports, que reescribe sus fetch
+ * dentro de rewriteModuleImports, y reescribir una data: URL es un
+ * no-op — see rewriteFetchUrls). Corre después de
+ * rewriteInlineModuleImports y antes de inlinar los <script src>,
+ * para no volver a escanear los bloques que ese pase crea.
+ */
+function rewriteInlineScriptFetches(html: string, byPath: Map<string, string>): string {
+  return html.replace(
+    /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi,
+    (m, attrs: string, body: string) => {
+      if (/\bsrc\s*=/.test(attrs)) return m; // con src: lo inlina el pase de <script src>
+      // Solo JavaScript: un bloque type="application/json" (o
+      // cualquier otro tipo no-JS) es datos, no código — un
+      // `fetch('…')` dentro de su texto no es una llamada.
+      const type = attrValue(`<script ${attrs}>`, 'type');
+      if (
+        type !== null &&
+        !['module', 'text/javascript', 'application/javascript', 'text/ecmascript'].includes(
+          type.trim().toLowerCase(),
+        )
+      ) {
+        return m;
+      }
+      const rewritten = rewriteFetchUrls(body, byPath);
       return rewritten === body ? m : `<script${attrs}>${rewritten}</script>`;
     },
   );
@@ -1544,7 +1740,21 @@ function rewriteCssUrls(
  * especificador a una data: URL con el contenido del archivo
  * importado (see rewriteModuleImports): dejado tal cual resolvería
  * contra la misma base y fallaría en silencio mientras el ZIP lo
- * resuelve.
+ * resuelve. Un import JSON con su atributo (`import data from
+ * './data.json' with { type: 'json' }`) se resuelve igual, a una
+ * data:application/json con el contenido del archivo (see
+ * jsonDataUri): sin él el import fallaba en la vista previa mientras
+ * el ZIP lo resolvía, el mismo hueco un nivel más hondo. Un
+ * `fetch('./data.json')` dentro del código del proyecto — en un
+ * módulo, en un script clásico o en un bloque en línea — se resuelve
+ * igual, a una data: URL con el contenido crudo del archivo y su
+ * MIME (see rewriteFetchUrls): sin él el fetch rechazaba en la vista
+ * previa mientras el ZIP lo resolvía, el mismo hueco un nivel más
+ * hondo todavía, en la lectura de datos. Y la propia política CSP de
+ * la vista previa tuvo que abrir `data:` en `connect-src` (y en
+ * `script-src`, para los import de módulo de los lotes anteriores) —
+ * sin ese permiso el navegador bloquearía la data: URL que la propia
+ * vista previa emite (see PREVIEW_CSP).
  *
  * Los atributos que cambian el comportamiento de la etiqueta se
  * conservan al inlinear: un `<script type="module" src="app.js">` se
@@ -1585,6 +1795,11 @@ export function buildPreviewHtml(files: ProjectFile[]): string {
   // crea (see rewriteInlineModuleImports).
   html = rewriteInlineModuleImports(html, byPath);
 
+  // fetch('./data.json') dentro de un <script> escrito en el propio
+  // index.html (clásico o de módulo): se reescribe igual antes de
+  // inlinar los <script src> (see rewriteInlineScriptFetches).
+  html = rewriteInlineScriptFetches(html, byPath);
+
   // Inline <script src="..."></script> for project JS files.
   html = html.replace(
     /<script\b[^>]*src=["']([^"']+)["'][^>]*>\s*<\/script>/gi,
@@ -1603,12 +1818,17 @@ export function buildPreviewHtml(files: ProjectFile[]): string {
       // arranca con el propio archivo, así que un auto-import (o un
       // ciclo) se deja intacto en vez de recursar para siempre. En
       // un script clásico no hay import válidos, así que no se toca.
+      // Los fetch() del archivo se reescriben en ambos casos (see
+      // rewriteFetchUrls): en un módulo van dentro de
+      // rewriteModuleImports; en un clásico van aquí, porque un
+      // fetch('./data.json') también resuelve contra about:srcdoc y
+      // también falla en silencio mientras el ZIP lo resuelve.
       const isModule = type !== null && type.trim().toLowerCase() === 'module';
       const name = normalizeLocalRef(src);
       const body =
         isModule && name !== null
           ? rewriteModuleImports(js, byPath, new Set([name]))
-          : js;
+          : rewriteFetchUrls(js, byPath);
       return `<script${attrs}>\n/* inlined from ${escapeComment(normalizeLocalRef(src) ?? src)} */\n${escapeInlineJs(body)}\n</script>`;
     },
   );
