@@ -36,7 +36,10 @@ import type { ProjectFile } from '../types';
  * fix and the 08-12 JSON-import fix only become real in a browser with
  * this line: before it, their data: URLs were CSP-blocked in the
  * preview (their real-browser confirmation was still pending, as their
- * logs said).
+ * logs said). The same data: in connect-src also covers the 10-12
+ * `new Request()` and `XMLHttpRequest.open()` fixes with no policy
+ * change: a Request built from a data: URL and an XHR opened against
+ * one are connect fetches under the same directive as fetch().
  *
  * This matters most for the "open in new tab" view, which — unlike the
  * sandboxed iframe — runs without the iframe sandbox. If the project already
@@ -1458,9 +1461,15 @@ function fetchDataUri(name: string, content: string): string | null {
  * exacta de un fetch cambiaría de texto. Idempotente: una data: URL
  * ya reescrita no es una referencia local (see normalizeLocalRef) y
  * se deja tal cual en un segundo pase.
+ *
+ * Al final aplica también rewriteRequestUrls: `new Request()` y
+ * `xhr.open()` son el mismo hueco por otra API (see ahí), y
+ * reescribirlos aquí hace que los tres lleguen juntos a cada punto
+ * de llamada — módulos importados transitivamente incluidos (see
+ * rewriteModuleImports) — sin tocar esos puntos.
  */
 function rewriteFetchUrls(js: string, byPath: Map<string, string>): string {
-  return js.replace(
+  const rewritten = js.replace(
     /(\bfetch\s*\(\s*)(["'])([^"']+)\2/g,
     (m, prefix: string, quote: string, spec: string) => {
       const name = normalizeLocalRef(spec);
@@ -1472,6 +1481,81 @@ function rewriteFetchUrls(js: string, byPath: Map<string, string>): string {
       return `${prefix}${quote}${uri}${quote}`;
     },
   );
+  return rewriteRequestUrls(rewritten, byPath);
+}
+
+/**
+ * Reescribe las otras dos formas de pedir un archivo del proyecto
+ * dentro de un JavaScript — `new Request('./data.json')` y
+ * `xhr.open('GET', './data.json')` — sustituyendo la URL relativa
+ * por la misma data: URL con el contenido crudo del archivo y su
+ * MIME que usa el fetch (see fetchDataUri).
+ *
+ * El hueco: el siguiente eslabón de la cadena de "la vista previa
+ * miente sobre el propio proyecto" (23-11 al 09-12), esta vez en
+ * la lectura de datos por otra API — el gemelo exacto del fetch()
+ * de ayer: un Request construido con una URL relativa, o un XHR
+ * abierto contra ella, resuelven contra la base about:srcdoc, que
+ * no puede resolver nada — el `fetch(request)` rechaza o el
+ * `xhr.onload` nunca llega y la app se queda a medias en silencio
+ * mientras el ZIP exportado los resuelve, con los archivos lado a
+ * lado. Sin cambio de CSP: un Request con data: URL y un XHR a una
+ * data: URL son fetches de conexión, y `connect-src` ya incluye
+ * `data:` desde el lote del 09-12 (see PREVIEW_CSP) — el permiso
+ * que abrió el fetch cubre estas dos APIs sin tocar la política.
+ *
+ * Solo literales entrecomillados que resuelven a un archivo del
+ * proyecto. En `new Request('archivo', opciones?)` el primer
+ * argumento es la URL y el segundo (opciones) se conserva tal cual,
+ * como el segundo argumento del fetch. En `xhr.open(método,
+ * 'archivo', async?, usuario?, contraseña?)` la URL es el SEGUNDO
+ * argumento: el método (literal entrecomillado o identificador
+ * simple, p. ej. `xhr.open(method, './data.json')`) y los
+ * argumentos que siguen se conservan. Quedan intactos: externos,
+ * inexistentes, con subcarpeta, con plantilla, con variable y con
+ * método en plantilla. `window.open` queda fuera a propósito: abrir
+ * una ventana no es pedir datos — su segundo argumento es el nombre
+ * de la ventana, no una URL — así que un receptor `window`, `self`,
+ * `globalThis`, `top` o `parent` no se reescribe (un
+ * `window.open('./page.html', '_blank')` seguiría roto como hoy en
+ * la vista previa, pero eso es navegación, no lectura de datos, y
+ * en el iframe con sandbox sin allow-popups el popup se bloquea de
+ * todos modos). La misma salvedad que en rewriteFetchUrls para
+ * comentarios y cadenas: el valor reescrito sigue siendo una URL
+ * válida que devuelve el mismo archivo. Idempotente por la misma
+ * razón: una data: URL no es una referencia local.
+ */
+function rewriteRequestUrls(js: string, byPath: Map<string, string>): string {
+  const WINDOW_RECEIVERS = new Set(['window', 'self', 'globalThis', 'top', 'parent']);
+  const toDataUri = (spec: string): string | null => {
+    const name = normalizeLocalRef(spec);
+    if (name === null) return null;
+    const content = byPath.get(name);
+    if (content === undefined) return null;
+    return fetchDataUri(name, content);
+  };
+  // new Request('archivo', opciones?): la URL es el primer argumento.
+  js = js.replace(
+    /(\bnew\s+Request\s*\(\s*)(["'])([^"']+)\2/g,
+    (m, prefix: string, quote: string, spec: string) => {
+      const uri = toDataUri(spec);
+      if (uri === null) return m;
+      return `${prefix}${quote}${uri}${quote}`;
+    },
+  );
+  // xhr.open(método, 'archivo', …): la URL es el segundo argumento.
+  // El receptor se captura para excluir window.open (see arriba); el
+  // método acepta literal entrecomillado o identificador simple.
+  js = js.replace(
+    /(\b([A-Za-z_$][\w$]*)\s*\.\s*open\s*\(\s*(?:["'][^"']*["']|[A-Za-z_$][\w$]*)\s*,\s*)(["'])([^"']+)\3/g,
+    (m, prefix: string, receiver: string, quote: string, spec: string) => {
+      if (WINDOW_RECEIVERS.has(receiver)) return m;
+      const uri = toDataUri(spec);
+      if (uri === null) return m;
+      return `${prefix}${quote}${uri}${quote}`;
+    },
+  );
+  return js;
 }
 
 /**
@@ -1636,7 +1720,10 @@ function rewriteInlineModuleImports(html: string, byPath: Map<string, string>): 
  * todos los bloques sin src (clásicos y de módulo: los de módulo ya
  * pasaron por rewriteInlineModuleImports, que reescribe sus fetch
  * dentro de rewriteModuleImports, y reescribir una data: URL es un
- * no-op — see rewriteFetchUrls). Corre después de
+ * no-op — see rewriteFetchUrls). `new Request()` y `xhr.open()` van
+ * dentro del mismo pase (see rewriteRequestUrls, llamado al final de
+ * rewriteFetchUrls), así que un bloque en línea con un Request o un
+ * XHR se reescribe igual sin tocar este pase. Corre después de
  * rewriteInlineModuleImports y antes de inlinar los <script src>,
  * para no volver a escanear los bloques que ese pase crea.
  */
@@ -1750,11 +1837,18 @@ function rewriteCssUrls(
  * igual, a una data: URL con el contenido crudo del archivo y su
  * MIME (see rewriteFetchUrls): sin él el fetch rechazaba en la vista
  * previa mientras el ZIP lo resolvía, el mismo hueco un nivel más
- * hondo todavía, en la lectura de datos. Y la propia política CSP de
- * la vista previa tuvo que abrir `data:` en `connect-src` (y en
+ * hondo todavía, en la lectura de datos. Y las otras dos APIs que
+ * piden un archivo — `new Request('./data.json')` y
+ * `xhr.open('GET', './data.json')` — se resuelven igual (see
+ * rewriteRequestUrls): sin ellas el Request o el XHR fallaban en
+ * silencio en la vista previa mientras el ZIP los resolvía, el
+ * mismo hueco por otra API. Y la propia política CSP de la vista
+ * previa tuvo que abrir `data:` en `connect-src` (y en
  * `script-src`, para los import de módulo de los lotes anteriores) —
  * sin ese permiso el navegador bloquearía la data: URL que la propia
- * vista previa emite (see PREVIEW_CSP).
+ * vista previa emite (see PREVIEW_CSP) — el permiso que abrió el
+ * fetch cubre también el Request y el XHR, que son fetches de
+ * conexión bajo la misma directiva.
  *
  * Los atributos que cambian el comportamiento de la etiqueta se
  * conservan al inlinear: un `<script type="module" src="app.js">` se
@@ -1822,7 +1916,10 @@ export function buildPreviewHtml(files: ProjectFile[]): string {
       // rewriteFetchUrls): en un módulo van dentro de
       // rewriteModuleImports; en un clásico van aquí, porque un
       // fetch('./data.json') también resuelve contra about:srcdoc y
-      // también falla en silencio mientras el ZIP lo resuelve.
+      // también falla en silencio mientras el ZIP lo resuelve. Los
+      // `new Request()` y `xhr.open()` del archivo van dentro del
+      // mismo pase (see rewriteRequestUrls): el mismo hueco por otra
+      // API, en ambos casos igual.
       const isModule = type !== null && type.trim().toLowerCase() === 'module';
       const name = normalizeLocalRef(src);
       const body =
